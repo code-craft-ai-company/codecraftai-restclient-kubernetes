@@ -204,6 +204,12 @@ have to be rewritten.
    SHALL win on attribute access, because `response.items` reading the
    resource list is the point of a list response; the mapping view SHALL
    remain reachable as `dict_items()` and as `dict.items(obj)`.
+3a. WHEN the value of such a field is a list or an object THE SYSTEM SHALL
+   return it as a callable `list` / `ApiObject` subclass, so that
+   `obj.items` is the data and `obj.items()` still runs the `dict` method
+   (decision D36, MYT-445). `json.dumps`, `copy.copy`, `copy.deepcopy`,
+   `pickle` and `yaml.dump` / `yaml.safe_dump` SHALL work on an `ApiObject`
+   that carries such a field, and a YAML dump SHALL be a plain mapping.
 4. WHEN the response carries no body, or the body does not decode, THE SYSTEM
    SHALL return an empty `ApiObject`; WHEN the decoded body is not a JSON
    object THE SYSTEM SHALL return it wrapped as

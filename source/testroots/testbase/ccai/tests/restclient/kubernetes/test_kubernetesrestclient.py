@@ -12,6 +12,13 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import copy
+import json
+import pickle
+
+import requests
+import yaml
+
 from ccai import testbase
 
 from ccai.restclient.kubernetes.apiobject import ApiObject
@@ -287,4 +294,118 @@ def test_missing_field_reads_as_none():
     obj = ApiObject({"metadata": {"name": "x"}})
     assert obj.status is None
     assert obj.metadata.labels is None
+    return
+
+
+def test_acronym_fields_resolve_by_sdk_snake_case():
+    """
+        MYT-098: acronym-bearing wire names answer the SDK's snake_case
+        spelling.
+    """
+    obj = ApiObject({"spec": {"clusterIP": "10.96.0.10",
+                              "podCIDR": "10.1.0.0/24"},
+                     "status": {"podIP": "10.1.2.3", "hostIP": "192.168.1.5",
+                                "containerStatuses": [
+                                    {"containerID": "containerd://x"}]}})
+    assert obj.spec.cluster_ip == "10.96.0.10"
+    assert obj.spec.pod_cidr == "10.1.0.0/24"
+    assert obj.status.pod_ip == "10.1.2.3"
+    assert obj.status.host_ip == "192.168.1.5"
+    assert obj.status.container_statuses[0].container_id == "containerd://x"
+    return
+
+
+def test_list_response_survives_json_copy_pickle_and_yaml():
+    """
+        MYT-445: a list response, whose ``items`` field shadows
+        ``dict.items``, is serialised, copied and pickled like the dict it
+        is.
+    """
+    payload = {"kind": "PodList", "items": [{"a": 1}]}
+    obj = ApiObject(payload)
+
+    assert json.loads(json.dumps(obj)) == payload
+    assert json.loads(json.dumps(obj, indent=2, sort_keys=True)) == payload
+    assert copy.deepcopy(obj) == obj
+    assert copy.copy(obj) == obj
+    assert pickle.loads(pickle.dumps(obj)) == obj
+    assert yaml.safe_load(yaml.dump(obj)) == payload
+    assert yaml.safe_load(yaml.safe_dump(obj)) == payload
+    assert obj.items[0].a == 1
+    return
+
+
+def test_shadowing_field_is_the_data_and_still_the_dict_method():
+    """
+        MYT-445 (D36): ``obj.items`` is the API field and ``obj.items()``
+        is still ``dict.items``, for a list value and for an object value;
+        the object stays a ``dict``.
+    """
+    obj = ApiObject({"kind": "PodList",
+                     "items": [{"metadata": {"name": "p1"}}]})
+
+    assert isinstance(obj, dict)
+    assert isinstance(obj.items, list)
+    assert len(obj.items) == 1
+    assert obj.items == [{"metadata": {"name": "p1"}}]
+    assert obj.items[0].metadata.name == "p1"
+    assert list(obj.items()) == list(dict.items(obj))
+    assert list(obj.dict_items()) == list(dict.items(obj))
+    assert sorted(obj.keys()) == ["items", "kind"]
+
+    # An object-valued field of the same name (a CRD property schema).
+    schema_payload = {"type": "array", "items": {"type": "string"}}
+    schema = ApiObject(schema_payload)
+
+    assert isinstance(schema.items, ApiObject)
+    assert schema.items.type == "string"
+    assert schema.items["type"] == "string"
+    assert list(schema.items()) == list(dict.items(schema))
+    assert json.loads(json.dumps(schema)) == schema_payload
+    return
+
+
+def test_copies_of_a_shadowing_field_are_plain_values():
+    """
+        MYT-445 (D36): copying, pickling or dumping the field value itself
+        gives a plain list / ``ApiObject`` that no longer refers to the
+        object it was read from, and a deep copy shares nothing.
+    """
+    obj = ApiObject({"items": [{"a": 1}], "values": {"b": 2}})
+
+    copied_items = copy.deepcopy(obj.items)
+    assert type(copied_items) is list
+    assert copied_items == [{"a": 1}]
+    assert type(pickle.loads(pickle.dumps(obj.items))) is list
+    assert yaml.safe_load(yaml.safe_dump(obj.items)) == [{"a": 1}]
+
+    copied_values = copy.deepcopy(obj.values)
+    assert type(copied_values) is ApiObject
+    assert copied_values == {"b": 2}
+    assert type(pickle.loads(pickle.dumps(obj.values))) is ApiObject
+    assert yaml.safe_load(yaml.safe_dump(obj.values)) == {"b": 2}
+
+    clone = copy.deepcopy(obj)
+    assert type(clone) is ApiObject
+    clone["items"].append({"a": 2})
+    assert len(obj["items"]) == 1
+    assert len(clone.items) == 2
+    return
+
+
+def test_supplied_session_receives_token_and_tls_material():
+    """
+        MYT-793: a caller-supplied session is configured with the resolved
+        token, CA bundle and client certificate.
+    """
+    resolution = KubeConfigResolution(
+        server_url="https://k8s.example.test:6443", token="s3cr3t",
+        ca_path="/etc/ccai/kube/ca.crt", client_cert_path="/tmp/c.pem",
+        client_key_path="/tmp/k.pem")
+    supplied = requests.Session()
+    KubernetesRestClient(resolution=resolution, session=supplied)
+    assert supplied.headers.get("Authorization") == "Bearer s3cr3t"
+    assert supplied.verify == "/etc/ccai/kube/ca.crt"
+    assert supplied.cert == ("/tmp/c.pem", "/tmp/k.pem")
+    supplied.close()
     return

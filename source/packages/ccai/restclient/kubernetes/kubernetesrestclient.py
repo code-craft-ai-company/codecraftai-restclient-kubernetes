@@ -59,7 +59,8 @@ class KubernetesRestClient:
             :param resolution: The resolved connection material.
             :param session: Optional pre-built ``requests.Session`` — the
                 test seam, and the way a caller supplies custom transport
-                adapters or proxies.
+                adapters or proxies.  The resolved token, CA / verification
+                setting and client certificate are applied to it as well.
             :param timeout_seconds: The default per-request timeout.
         """
         self._resolution: KubeConfigResolution = resolution
@@ -67,6 +68,7 @@ class KubernetesRestClient:
 
         if session is not None:
             self._session = session
+            self._configure_session(session=session)
         else:
             self._session = self._build_session()
 
@@ -122,7 +124,25 @@ class KubernetesRestClient:
             :returns: The configured session.
         """
         session = requests.Session()
+        session.verify = True
 
+        self._configure_session(session=session)
+
+        rtnval = session
+        return rtnval
+
+    def _configure_session(self, *, session: Any) -> None:
+        """
+            Apply the resolved credential and TLS material to a session,
+            whether built here or supplied by the caller.
+
+            A supplied session keeps its own ``verify`` setting unless the
+            resolution names a CA bundle or disables verification.
+
+            :param session: The session to configure.
+
+            :returns: ``None``
+        """
         if self._resolution.token is not None:
             session.headers.update({
                 "Authorization": "Bearer {}".format(self._resolution.token)
@@ -134,8 +154,6 @@ class KubernetesRestClient:
             session.verify = False
         elif self._resolution.ca_path is not None:
             session.verify = self._resolution.ca_path
-        else:
-            session.verify = True
 
         if self._resolution.client_cert_path is not None:
             if self._resolution.client_key_path is not None:
@@ -144,8 +162,7 @@ class KubernetesRestClient:
             else:
                 session.cert = self._resolution.client_cert_path
 
-        rtnval = session
-        return rtnval
+        return
 
     def request(self, *, method: str, path: str,
                 params: Optional[Dict[str, Any]] = None,

@@ -13,6 +13,8 @@ __credits__ = []
 
 
 import base64
+import gc
+import glob
 import os
 import tempfile
 
@@ -24,6 +26,7 @@ import yaml
 
 from ccai.errors.exceptions import SemanticError
 
+from ccai.restclient.kubernetes import kubeconfigresolver as resolver_module
 from ccai.restclient.kubernetes.kubeconfigresolver import (
     IN_CLUSTER_HOST_VARIABLE, IN_CLUSTER_PORT_VARIABLE, KubeConfigResolver
 )
@@ -274,4 +277,109 @@ def test_in_cluster_has_no_contexts():
     with patch.dict(os.environ, {IN_CLUSTER_HOST_VARIABLE: "10.96.0.1",
                                  IN_CLUSTER_PORT_VARIABLE: "443"}):
         assert KubeConfigResolver(in_cluster=True).available_contexts() == []
+    return
+
+
+def _embedded_config():
+    pem = base64.b64encode(
+        b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+    ).decode("ascii")
+    config = _token_config()
+    config["clusters"][0]["cluster"]["certificate-authority-data"] = pem
+    config["users"] = [{"name": "lab-user",
+                        "user": {"client-certificate-data": pem,
+                                 "client-key-data": pem}}]
+    return config
+
+
+def test_embedded_material_is_removed_when_resolution_is_released():
+    """
+        MYT-232: key, certificate and CA files written from embedded data
+        do not outlive the resolution.
+    """
+    with tempfile.TemporaryDirectory() as private_tmp:
+        with patch.object(tempfile, "tempdir", private_tmp):
+            resolution = KubeConfigResolver(
+                kubeconfig_dict=_embedded_config()).resolve()
+            pattern = os.path.join(private_tmp, "**", "*.pem")
+            assert len(glob.glob(pattern, recursive=True)) == 3
+            del resolution
+            gc.collect()
+            leftovers = glob.glob(pattern, recursive=True)
+        assert leftovers == [], leftovers
+    return
+
+
+def test_close_removes_embedded_material():
+    """
+        MYT-232: ``close()`` removes the material immediately and may be
+        called twice.
+    """
+    with tempfile.TemporaryDirectory() as private_tmp:
+        with patch.object(tempfile, "tempdir", private_tmp):
+            resolution = KubeConfigResolver(
+                kubeconfig_dict=_embedded_config()).resolve()
+            key_path = resolution.client_key_path
+            assert os.path.exists(key_path)
+            resolution.close()
+            resolution.close()
+            assert os.path.exists(key_path) is False
+            assert os.path.exists(resolution.material_dir) is False
+    return
+
+
+def test_in_cluster_without_ca_file_keeps_verification_on():
+    """
+        MYT-233: a missing service-account CA file falls back to the system
+        trust store instead of disabling verification.
+    """
+    with tempfile.TemporaryDirectory() as private_tmp:
+        missing_ca = os.path.join(private_tmp, "ca.crt")
+        missing_token = os.path.join(private_tmp, "token")
+        with patch.object(resolver_module, "IN_CLUSTER_CA_PATH", missing_ca), \
+                patch.object(resolver_module, "IN_CLUSTER_TOKEN_PATH", missing_token), \
+                patch.dict(os.environ, {IN_CLUSTER_HOST_VARIABLE: "10.96.0.1",
+                                        IN_CLUSTER_PORT_VARIABLE: "443"}):
+            resolution = KubeConfigResolver(in_cluster=True).resolve()
+            assert resolution.verify is True
+            assert resolution.ca_path is None
+
+            opted_out = KubeConfigResolver(
+                in_cluster=True, insecure_skip_tls_verify=True).resolve()
+            assert opted_out.verify is False
+    return
+
+
+def test_in_cluster_ipv6_host_is_bracketed():
+    """
+        MYT-791: an IPv6 service host is bracketed in the URL.
+    """
+    with patch.dict(os.environ, {IN_CLUSTER_HOST_VARIABLE: "fd00::1",
+                                 IN_CLUSTER_PORT_VARIABLE: "443"}):
+        resolution = KubeConfigResolver(in_cluster=True).resolve()
+    assert resolution.server_url == "https://[fd00::1]:443"
+    return
+
+
+def test_relative_paths_resolve_against_kubeconfig_directory():
+    """
+        MYT-792: relative file references resolve against the kubeconfig's
+        directory, as kubectl does.
+    """
+    with tempfile.TemporaryDirectory() as config_dir:
+        config = _token_config()
+        config["clusters"][0]["cluster"]["certificate-authority"] = "ca.crt"
+        config["users"] = [{"name": "lab-user",
+                            "user": {"client-certificate": "certs/client.crt",
+                                     "client-key": "certs/client.key"}}]
+        config_path = os.path.join(config_dir, "config")
+        Path(config_path).write_text(yaml.safe_dump(config))
+
+        resolution = KubeConfigResolver(kubeconfig_path=config_path).resolve()
+
+        assert resolution.ca_path == os.path.join(config_dir, "ca.crt")
+        assert resolution.client_cert_path == os.path.join(
+            config_dir, "certs", "client.crt")
+        assert resolution.client_key_path == os.path.join(
+            config_dir, "certs", "client.key")
     return
