@@ -26,7 +26,9 @@ __credits__ = []
 
 import base64
 import os
+import shutil
 import tempfile
+import weakref
 
 from typing import Dict, List, Optional
 
@@ -58,6 +60,10 @@ class KubeConfigResolution:
         :ivar verify: ``False`` when the kubeconfig disables TLS
             verification, otherwise ``True``.
         :ivar context: The context name this resolution came from.
+        :ivar material_dir: The private directory holding key, certificate
+            and CA files written from embedded kubeconfig data, or ``None``.
+            It is removed by :meth:`close`, or when the resolution is
+            garbage collected, so key material does not outlive its use.
     """
 
     def __init__(self, *, server_url: str, token: Optional[str] = None,
@@ -65,7 +71,8 @@ class KubeConfigResolution:
                  client_cert_path: Optional[str] = None,
                  client_key_path: Optional[str] = None,
                  verify: bool = True,
-                 context: Optional[str] = None) -> None:
+                 context: Optional[str] = None,
+                 material_dir: Optional[str] = None) -> None:
         """
             Construct a KubeConfigResolution.
 
@@ -76,6 +83,8 @@ class KubeConfigResolution:
             :param client_key_path: Optional client key path.
             :param verify: Whether TLS verification is enabled.
             :param context: The originating context name.
+            :param material_dir: Optional private directory of materialised
+                PEM files that this resolution owns and removes.
         """
         self.server_url: str = server_url
         self.token: Optional[str] = token
@@ -84,26 +93,61 @@ class KubeConfigResolution:
         self.client_key_path: Optional[str] = client_key_path
         self.verify: bool = verify
         self.context: Optional[str] = context
+        self.material_dir: Optional[str] = material_dir
+
+        self._material_finalizer: Optional[weakref.finalize] = None
+        if material_dir is not None:
+            self._material_finalizer = weakref.finalize(
+                self, _remove_material_dir, material_dir)
+        return
+
+    def close(self) -> None:
+        """
+            Remove the materialised PEM files now rather than when the
+            resolution is garbage collected.  Safe to call more than once.
+
+            :returns: ``None``
+        """
+        if self._material_finalizer is not None:
+            self._material_finalizer()
         return
 
 
-def _write_temp_pem(*, data_b64: str, suffix: str) -> str:
+def _remove_material_dir(material_dir: str) -> None:
+    """
+        Remove a private directory of materialised PEM files.
+
+        Runs from a ``weakref.finalize`` callback (possibly at interpreter
+        exit), where raising would only print a warning, so a directory that
+        is already gone is not an error.
+
+        :param material_dir: The directory to remove.
+
+        :returns: ``None``
+    """
+    shutil.rmtree(material_dir, ignore_errors=True)
+    return
+
+
+def _write_temp_pem(*, data_b64: str, suffix: str, directory: str) -> str:
     """
         Materialise base64 PEM data from a kubeconfig into a temp file.
 
         ``requests`` takes CA bundles and client certs as filesystem paths,
         while kubeconfigs embed them base64-inline, so embedded material has
         to be written out.  The file is created with owner-only permissions
-        because it may carry a private key.
+        because it may carry a private key, inside a private directory that
+        the owning :class:`KubeConfigResolution` removes.
 
         :param data_b64: The base64-encoded PEM text.
         :param suffix: The file suffix to use.
+        :param directory: The private directory to write into.
 
         :returns: The path of the written file.
     """
     decoded = base64.b64decode(data_b64)
     handle = tempfile.NamedTemporaryFile(mode="wb", suffix=suffix,
-                                         delete=False)
+                                         dir=directory, delete=False)
     try:
         os.chmod(handle.name, 0o600)
         handle.write(decoded)
@@ -124,14 +168,23 @@ class KubeConfigResolver:
     def __init__(self, *, kubeconfig_path: Optional[str] = None,
                  kubeconfig_dict: Optional[Dict[str, object]] = None,
                  in_cluster: bool = False,
-                 context: Optional[str] = None) -> None:
+                 context: Optional[str] = None,
+                 insecure_skip_tls_verify: bool = False) -> None:
         """
             Construct a KubeConfigResolver.
 
             :param kubeconfig_path: Filesystem path of a kubeconfig file.
+                Relative ``certificate-authority``, ``client-certificate``
+                and ``client-key`` paths in it are resolved against the
+                file's directory, as kubectl does.
             :param kubeconfig_dict: An in-memory kubeconfig dict.
             :param in_cluster: When ``True`` use the in-cluster context.
             :param context: The named context to activate.
+            :param insecure_skip_tls_verify: Explicit opt-out that disables
+                TLS verification for any source (for lab clusters with
+                self-signed certificates).  Defaults to ``False``; an
+                in-cluster context without the service-account CA file
+                verifies against the system trust store instead.
 
             :raises: SemanticError when zero or multiple sources are given.
         """
@@ -166,6 +219,7 @@ class KubeConfigResolver:
         self.kubeconfig_dict: Optional[Dict[str, object]] = kubeconfig_dict
         self.in_cluster: bool = in_cluster
         self.context: Optional[str] = context
+        self.insecure_skip_tls_verify: bool = insecure_skip_tls_verify
         return
 
     def _load_config_dict(self) -> Optional[Dict[str, object]]:
@@ -241,9 +295,18 @@ class KubeConfigResolver:
         if os.path.exists(IN_CLUSTER_CA_PATH) is True:
             ca_path = IN_CLUSTER_CA_PATH
 
+        # Without the service-account CA file the system trust store is used;
+        # verification is only switched off by the explicit opt-out, never
+        # silently while the bearer token is being sent.
+        verify = self.insecure_skip_tls_verify is not True
+
+        # An IPv6 service host must be bracketed in a URL.
+        if ":" in host and host.startswith("[") is False:
+            host = "[{}]".format(host)
+
         rtnval = KubeConfigResolution(
             server_url="https://{}:{}".format(host, port),
-            token=token, ca_path=ca_path, verify=ca_path is not None,
+            token=token, ca_path=ca_path, verify=verify,
             context=None)
         return rtnval
 
@@ -363,27 +426,26 @@ class KubeConfigResolver:
                 raise SemanticError(err_msg) from None
 
         verify = cluster.get("insecure-skip-tls-verify", False) is not True
+        if self.insecure_skip_tls_verify is True:
+            verify = False
 
-        ca_path = cluster.get("certificate-authority", None)
+        ca_path = self._config_relative_path(
+            path=cluster.get("certificate-authority", None))
         ca_data = cluster.get("certificate-authority-data", None)
-        if ca_path is None and ca_data is not None:
-            ca_path = _write_temp_pem(data_b64=ca_data, suffix="-ca.pem")
 
         token = user.get("token", None)
 
-        client_cert_path = user.get("client-certificate", None)
+        client_cert_path = self._config_relative_path(
+            path=user.get("client-certificate", None))
         client_cert_data = user.get("client-certificate-data", None)
-        if client_cert_path is None and client_cert_data is not None:
-            client_cert_path = _write_temp_pem(data_b64=client_cert_data,
-                                               suffix="-cert.pem")
 
-        client_key_path = user.get("client-key", None)
+        client_key_path = self._config_relative_path(
+            path=user.get("client-key", None))
         client_key_data = user.get("client-key-data", None)
-        if client_key_path is None and client_key_data is not None:
-            client_key_path = _write_temp_pem(data_b64=client_key_data,
-                                              suffix="-key.pem")
 
-        if token is None and client_cert_path is None:
+        # Checked before any key material is written, so a rejected
+        # kubeconfig leaves nothing behind.
+        if token is None and client_cert_path is None and client_cert_data is None:
             err_msg_lines = ["The kubeconfig user carries no credential."]
             err_msg_lines.append("CONTEXT: {}".format(context_name))
             err_msg_lines.append(
@@ -391,9 +453,57 @@ class KubeConfigResolver:
             err_msg = os.linesep.join(err_msg_lines)
             raise SemanticError(err_msg) from None
 
+        material_dir: Optional[str] = None
+        needs_ca = ca_path is None and ca_data is not None
+        needs_cert = client_cert_path is None and client_cert_data is not None
+        needs_key = client_key_path is None and client_key_data is not None
+
+        if needs_ca is True or needs_cert is True or needs_key is True:
+            # One private (owner-only) directory per resolution; the
+            # resolution removes it when it is closed or collected.
+            material_dir = tempfile.mkdtemp(prefix="ccai-kube-")
+            written = False
+            try:
+                if needs_ca is True:
+                    ca_path = _write_temp_pem(data_b64=ca_data, suffix="-ca.pem",
+                                              directory=material_dir)
+                if needs_cert is True:
+                    client_cert_path = _write_temp_pem(
+                        data_b64=client_cert_data, suffix="-cert.pem",
+                        directory=material_dir)
+                if needs_key is True:
+                    client_key_path = _write_temp_pem(
+                        data_b64=client_key_data, suffix="-key.pem",
+                        directory=material_dir)
+                written = True
+            finally:
+                if written is False:
+                    _remove_material_dir(material_dir)
+
         rtnval = KubeConfigResolution(
             server_url=server_url, token=token, ca_path=ca_path,
             client_cert_path=client_cert_path,
             client_key_path=client_key_path, verify=verify,
-            context=context_name)
+            context=context_name, material_dir=material_dir)
+        return rtnval
+
+    def _config_relative_path(self, *, path: Optional[str]) -> Optional[str]:
+        """
+            Resolve a file path named in a kubeconfig file the way kubectl
+            does: a relative path is relative to the kubeconfig file's
+            directory, not to the process working directory.  Paths from an
+            in-memory kubeconfig dict are returned unchanged.
+
+            :param path: The path from the kubeconfig, or ``None``.
+
+            :returns: The resolved path, or ``None``.
+        """
+        rtnval = path
+        if path is None or self.kubeconfig_path is None:
+            return rtnval
+
+        if os.path.isabs(path) is False:
+            config_dir = os.path.dirname(os.path.abspath(self.kubeconfig_path))
+            rtnval = os.path.join(config_dir, path)
+
         return rtnval

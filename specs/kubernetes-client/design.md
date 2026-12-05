@@ -69,6 +69,16 @@ actually contains that key — so `response.items` reads the resource list,
 which is what SDK-era consumer code expects. The mapping view stays reachable
 as `dict_items()` and via `dict.items(obj)`.
 
+The standard library calls `obj.items()` on any `dict` subclass (`json.dumps`,
+the default copy/pickle reduction), so a list or object value of a shadowing
+field is returned as a callable subclass — `ApiFieldList(list)` or
+`ApiFieldObject(ApiObject)` — whose `__call__` runs the `dict` method of the
+same name on the owning object (decision D36, MYT-445). `__reduce_ex__`,
+`__copy__` and `__deepcopy__` are built on `dict.items(self)`, a copy or
+pickle of a field value is a plain `list` / `ApiObject`, and YAML representers
+registered on PyYAML's stock dumpers write a plain mapping. A scalar or `null`
+value of a shadowing field cannot be made callable and is returned as it is.
+
 `KubernetesApiRequestError` (`kubernetesapierror.py`) is deliberately thin:
 `status`, `reason`, `body` — the attribute names the official SDK's
 `ApiException` carried. The transport reports faithfully; the consumer owns
