@@ -504,6 +504,8 @@ class KubeConfigResolver:
 
         if os.path.isabs(path) is False:
             config_dir = os.path.dirname(os.path.abspath(self.kubeconfig_path))
-            rtnval = os.path.join(config_dir, path)
+            # normpath gives the native separators, so 'certs/client.crt'
+            # from a kubeconfig is a well-formed path on Windows too.
+            rtnval = os.path.normpath(os.path.join(config_dir, path))
 
         return rtnval
